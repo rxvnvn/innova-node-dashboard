@@ -114,6 +114,18 @@ The dashboard is read-only and does not expose arbitrary RPC execution or creden
 
 Serve the same static frontend and implement `GET /api/v1/status` in the daemon according to `docs/API.md`. The frontend contains no Python-specific code.
 
+## Version 0.5.0
+
+Resource and storage observability for long IBD / soak runs, all sampled locally without
+adding wallet-walking RPCs: host CPU % and load, node RSS/RSS peak and process CPU, cgroup
+memory current/peak/max/swap and `memory.events`, disk bytes/ops per second and PSI pressure,
+datadir storage breakdown (`blk*.dat`, `blockindex`, `chainstate`, wallet, other) plus
+filesystem free/used, money supply verification status, restart counters (systemd `NRestarts`
+when `--node-unit` is given, plus PID changes observed), and incremental debug.log error/reorg
+counters with stall state. Sync speed includes 15-minute and 60-minute window averages; a
+memory/CPU history chart is added alongside the height graph. API schema 9 (additive).
+Environment options: `INNOVA_DASHBOARD_NODE_UNIT` (e.g. `innova-ibd.service`).
+
 ## Version 0.4.2
 
 Release-structure release — the deploy/rollback tooling is now inside a tagged

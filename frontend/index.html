@@ -51,6 +51,8 @@
         <div class="rate-grid">
           <div><span class="rate-val" id="rateCurrent">—</span><span class="rate-unit">blocks/min</span><span class="rate-name">Current</span></div>
           <div><span class="rate-val" id="rate5min">—</span><span class="rate-unit">blocks/min</span><span class="rate-name">5-min avg</span></div>
+          <div><span class="rate-val" id="rate15min">—</span><span class="rate-unit">blocks/min</span><span class="rate-name">15-min avg</span></div>
+          <div><span class="rate-val" id="rate60min">—</span><span class="rate-unit">blocks/min</span><span class="rate-name">60-min avg</span></div>
           <div><span class="rate-val" id="rateSession">—</span><span class="rate-unit">blocks/min</span><span class="rate-name">Session avg</span></div>
           <div><span class="rate-val" id="etaVal">—</span><span class="rate-unit" id="etaUnit"></span><span class="rate-name">ETA remaining</span></div>
         </div>
@@ -101,6 +103,52 @@
         <article><p class="label">Average ping</p><div id="ping" class="value">—</div></article>
         <article><p class="label">Received</p><div id="received" class="value small">—</div></article>
         <article><p class="label">Sent</p><div id="sent" class="value small">—</div></article>
+      </section>
+
+      <section id="resourceSection" class="details" hidden>
+        <div><span>Node RSS</span><b id="nodeRss">—</b></div>
+        <div><span>Node RSS peak</span><b id="nodeRssPeak">—</b></div>
+        <div><span>Node process CPU</span><b id="nodeCpu">—</b></div>
+        <div><span>Host CPU</span><b id="hostCpu">—</b></div>
+        <div><span>Load average</span><b id="hostLoad">—</b></div>
+        <div><span>cgroup MemoryCurrent</span><b id="cgCurrent">—</b></div>
+        <div><span>cgroup MemoryPeak</span><b id="cgPeak">—</b></div>
+        <div><span>cgroup MemoryMax</span><b id="cgMax">—</b></div>
+        <div><span>cgroup Swap</span><b id="cgSwap">—</b></div>
+        <div><span>cgroup oom / oom_kill</span><b id="cgOom">—</b></div>
+        <div><span>Disk read</span><b id="diskRead">—</b></div>
+        <div><span>Disk write</span><b id="diskWrite">—</b></div>
+        <div><span>Disk read / write ops</span><b id="diskOps">—</b></div>
+        <div><span>IO pressure some 10s / 60s</span><b id="psiIo">—</b></div>
+        <div><span>Memory pressure some 10s</span><b id="psiMem">—</b></div>
+      </section>
+
+      <section id="storageSection" class="details" hidden>
+        <div><span>Datadir total</span><b id="datadirTotal">—</b></div>
+        <div><span>Blocks (blk*.dat)</span><b id="sizeBlocks">—</b></div>
+        <div><span>Block index</span><b id="sizeBlockindex">—</b></div>
+        <div><span>Chainstate</span><b id="sizeChainstate">—</b></div>
+        <div><span>Wallet</span><b id="sizeWallet">—</b></div>
+        <div><span>Other</span><b id="sizeOther">—</b></div>
+        <div><span>Filesystem free</span><b id="fsFree">—</b></div>
+        <div><span>Filesystem used</span><b id="fsUsed">—</b></div>
+        <div><span>Money supply</span><b id="supply">—</b></div>
+        <div><span>Supply status</span><b id="supplyStatus">—</b></div>
+        <div><span>Restarts (systemd)</span><b id="nRestarts">—</b></div>
+        <div><span>Restarts observed (PID)</span><b id="restartsObserved">—</b></div>
+      </section>
+
+      <section id="diagSection" class="details" hidden>
+        <div><span>Log errors</span><b id="logErrors">—</b></div>
+        <div><span>Log reorgs</span><b id="logReorgs">—</b></div>
+        <div><span>Stall state</span><b id="stallState">—</b></div>
+        <div><span>Last error</span><b id="lastError">—</b></div>
+        <div><span>Last reorg</span><b id="lastReorg">—</b></div>
+      </section>
+
+      <section id="resourceGraphSection" class="graph-section" hidden>
+        <p class="label">Memory &amp; CPU history (memory current / peak, host CPU%)</p>
+        <canvas id="resourceGraph" width="600" height="90"></canvas>
       </section>
 
       <section id="hostSection" class="details" hidden>

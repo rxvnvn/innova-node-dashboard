@@ -19,12 +19,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-APP_VERSION = "0.4.3"
+APP_VERSION = "0.5.0"
 API_VERSION = "v1"
 HEIGHT_RE = re.compile(rb"SetBestChain:.*?\bheight=(\d+)\b")
 
-MAX_SAMPLES = 360
+MAX_SAMPLES = 1500
 SAMPLE_INTERVAL = 10
+SYSTEM_STORAGE_INTERVAL = 60
+RESOURCE_SAMPLES = 720
 STALE_HEALTHY_S = 60
 STALE_SLOW_S = 180
 EMA_ALPHA = 0.15
@@ -76,6 +78,7 @@ class Config:
     # ~1.4 s per call. 0 disables it; a positive value is a *slow* poll used only
     # for build identity (buildcommit/builddirty).
     build_info_interval: int = 0
+    node_unit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -227,6 +230,429 @@ class IBDSampler:
                 "bytes_sent": s.get("bytes_sent"),
             })
         return out
+
+
+def _read_text(path: str | Path) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def parse_cpu_totals(stat_text: str | None) -> tuple[int, int] | None:
+    """Total/idle jiffies from the aggregate ``cpu`` line of /proc/stat."""
+    if not stat_text:
+        return None
+    for line in stat_text.splitlines():
+        if line.startswith("cpu "):
+            try:
+                values = [int(x) for x in line.split()[1:]]
+            except ValueError:
+                return None
+            if len(values) < 4:
+                return None
+            idle = values[3] + (values[4] if len(values) > 4 else 0)
+            return sum(values), idle
+    return None
+
+
+def parse_diskstats(text: str | None) -> dict[str, dict[str, int]]:
+    """Parse /proc/diskstats, keeping whole block devices (partitions excluded)."""
+    out: dict[str, dict[str, int]] = {}
+    if not text:
+        return out
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 14:
+            continue
+        name = parts[2]
+        if name.startswith(("loop", "ram", "zram", "dm-", "md", "sr", "fd")):
+            continue
+        if name.startswith("nvme"):
+            if "p" in name[5:]:
+                continue
+        elif name.startswith("mmcblk"):
+            if "p" in name[6:]:
+                continue
+        elif name[-1:].isdigit():
+            continue
+        try:
+            out[name] = {
+                "reads": int(parts[3]),
+                "read_sectors": int(parts[5]),
+                "writes": int(parts[7]),
+                "write_sectors": int(parts[9]),
+            }
+        except ValueError:
+            continue
+    return out
+
+
+def parse_pressure(text: str | None) -> dict[str, dict[str, float]]:
+    """Parse a /proc/pressure/* file into {some: {...}, full: {...}}."""
+    out: dict[str, dict[str, float]] = {}
+    if not text:
+        return out
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        values: dict[str, float] = {}
+        for item in parts[1:]:
+            if "=" not in item:
+                continue
+            k, v = item.split("=", 1)
+            try:
+                values[k] = float(v)
+            except ValueError:
+                pass
+        out[parts[0]] = values
+    return out
+
+
+def parse_meminfo(text: str | None) -> dict[str, int]:
+    out: dict[str, int] = {}
+    if not text:
+        return out
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        k, rest = line.split(":", 1)
+        parts = rest.split()
+        if not parts:
+            continue
+        try:
+            out[k.strip()] = int(parts[0])
+        except ValueError:
+            pass
+    return out
+
+
+def _parse_proc_cgroup(text: str | None) -> str | None:
+    if not text:
+        return None
+    for line in text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0" and parts[2].startswith("/"):
+            return parts[2]
+    return None
+
+
+def _kb_value(line: str) -> int | None:
+    parts = line.split()
+    if len(parts) >= 2:
+        try:
+            return int(parts[1]) * 1024
+        except ValueError:
+            return None
+    return None
+
+
+def read_cgroup_memory(pid: int | None) -> dict[str, Any] | None:
+    """Effective cgroup memory state of the node process, including file cache."""
+    if not pid:
+        return None
+    path = _parse_proc_cgroup(_read_text(f"/proc/{pid}/cgroup"))
+    if not path:
+        return None
+    base = Path("/sys/fs/cgroup") / path.lstrip("/")
+
+    def num(name: str) -> int | str | None:
+        raw = _read_text(base / name)
+        if raw is None:
+            return None
+        raw = raw.strip()
+        if raw == "max":
+            return "max"
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+
+    events: dict[str, int] = {}
+    raw_events = _read_text(base / "memory.events")
+    if raw_events:
+        for line in raw_events.splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                try:
+                    events[parts[0]] = int(parts[1])
+                except ValueError:
+                    pass
+    return {
+        "path": path,
+        "memory_current": num("memory.current"),
+        "memory_peak": num("memory.peak"),
+        "memory_max": num("memory.max"),
+        "memory_swap_current": num("memory.swap.current"),
+        "memory_events": events or None,
+    }
+
+
+def read_process_stats(pid: int | None) -> dict[str, Any] | None:
+    if not pid:
+        return None
+    status = _read_text(f"/proc/{pid}/status") or ""
+    rss = None
+    hwm = None
+    for line in status.splitlines():
+        if line.startswith("VmRSS:"):
+            rss = _kb_value(line)
+        elif line.startswith("VmHWM:"):
+            hwm = _kb_value(line)
+    stat = _read_text(f"/proc/{pid}/stat")
+    ticks = None
+    if stat:
+        try:
+            rest = stat[stat.rindex(")") + 2:].split()
+            ticks = int(rest[11]) + int(rest[12])  # utime + stime
+        except (ValueError, IndexError):
+            ticks = None
+    return {"rss_bytes": rss, "rss_hwm_bytes": hwm, "cpu_ticks": ticks}
+
+
+class SystemSampler:
+    """Cheap host/node/disk/storage samples derived from /proc and cgroupfs."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self._prev_time: float | None = None
+        self._prev_cpu: tuple[int, int] | None = None
+        self._prev_proc_ticks: int | None = None
+        self._prev_disk: dict[str, dict[str, int]] | None = None
+        self._storage: dict[str, Any] | None = None
+        self._storage_at = 0.0
+        self._unit_restarts: int | None = None
+        self._unit_restarts_at = 0.0
+
+    def _unit_nrestarts(self, now: float) -> int | None:
+        if not self.config.node_unit:
+            return None
+        if self._unit_restarts_at and now - self._unit_restarts_at < 30:
+            return self._unit_restarts
+        self._unit_restarts_at = now
+        code, out, _err = run(["systemctl", "show", "-p", "NRestarts", "--value", self.config.node_unit], 5)
+        try:
+            self._unit_restarts = int(out.strip()) if code == 0 else None
+        except ValueError:
+            self._unit_restarts = None
+        return self._unit_restarts
+
+    def _storage_sample(self, now: float) -> dict[str, Any] | None:
+        datadir = self.config.datadir
+        if not datadir:
+            return None
+        if self._storage is not None and now - self._storage_at < SYSTEM_STORAGE_INTERVAL:
+            return self._storage
+        root = Path(datadir)
+        breakdown = {"blocks": 0, "blockindex": 0, "chainstate": 0, "wallet": 0, "other": 0}
+        total = 0
+        try:
+            for entry in os.scandir(root):
+                size = 0
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        for dirpath, _dirnames, filenames in os.walk(entry.path, followlinks=False):
+                            for fn in filenames:
+                                try:
+                                    size += os.stat(os.path.join(dirpath, fn), follow_symlinks=False).st_size
+                                except OSError:
+                                    pass
+                    else:
+                        size = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    size = 0
+                total += size
+                name = entry.name
+                if name.startswith("blk") and name.endswith(".dat"):
+                    breakdown["blocks"] += size
+                elif name.startswith("blockindex"):
+                    breakdown["blockindex"] += size
+                elif name.startswith("chainstate"):
+                    breakdown["chainstate"] += size
+                elif name.startswith("wallet"):
+                    breakdown["wallet"] += size
+                else:
+                    breakdown["other"] += size
+            vfs = os.statvfs(root)
+            free_bytes = vfs.f_bavail * vfs.f_frsize
+            total_bytes = vfs.f_blocks * vfs.f_frsize
+        except OSError:
+            free_bytes = None
+            total_bytes = None
+        self._storage = {
+            "datadir_total_bytes": total,
+            "filesystem_free_bytes": free_bytes,
+            "filesystem_total_bytes": total_bytes,
+            "filesystem_used_percent": (round((1 - free_bytes / total_bytes) * 100, 1)
+                                        if free_bytes is not None and total_bytes else None),
+            "breakdown": breakdown,
+        }
+        self._storage_at = now
+        return self._storage
+
+    def sample(self, pid: int | None) -> dict[str, Any]:
+        now = time.time()
+        totals = parse_cpu_totals(_read_text("/proc/stat"))
+        cpu_percent = None
+        if totals is not None and self._prev_cpu is not None:
+            dtot = totals[0] - self._prev_cpu[0]
+            didle = totals[1] - self._prev_cpu[1]
+            if dtot > 0:
+                cpu_percent = round(max(0.0, min(100.0, (1.0 - didle / dtot) * 100.0)), 1)
+        self._prev_cpu = totals
+        load = None
+        loadavg = _read_text("/proc/loadavg")
+        if loadavg:
+            try:
+                parts = loadavg.split()
+                load = [float(parts[0]), float(parts[1]), float(parts[2])]
+            except (ValueError, IndexError):
+                load = None
+        proc = read_process_stats(pid)
+        proc_cpu = None
+        if proc and proc.get("cpu_ticks") is not None and self._prev_proc_ticks is not None and self._prev_time is not None:
+            elapsed = now - self._prev_time
+            if elapsed > 0:
+                proc_cpu = round(max(0.0, (proc["cpu_ticks"] - self._prev_proc_ticks)
+                                     / float(os.sysconf("SC_CLK_TCK")) / elapsed * 100.0), 1)
+        if proc and proc.get("cpu_ticks") is not None:
+            self._prev_proc_ticks = proc["cpu_ticks"]
+        disk = parse_diskstats(_read_text("/proc/diskstats"))
+        disk_rates: dict[str, Any] = {}
+        if self._prev_disk is not None and self._prev_time is not None:
+            elapsed = now - self._prev_time
+            if elapsed > 0:
+                rd = rd_ops = wr = wr_ops = 0
+                for name, cur in disk.items():
+                    prev = self._prev_disk.get(name)
+                    if not prev:
+                        continue
+                    rd += (cur["read_sectors"] - prev["read_sectors"]) * 512
+                    wr += (cur["write_sectors"] - prev["write_sectors"]) * 512
+                    rd_ops += cur["reads"] - prev["reads"]
+                    wr_ops += cur["writes"] - prev["writes"]
+                disk_rates = {
+                    "read_bytes_per_s": round(max(0, rd) / elapsed, 1),
+                    "write_bytes_per_s": round(max(0, wr) / elapsed, 1),
+                    "read_ops_per_s": round(max(0, rd_ops) / elapsed, 1),
+                    "write_ops_per_s": round(max(0, wr_ops) / elapsed, 1),
+                }
+        self._prev_disk = disk
+        self._prev_time = now
+        disk_rates["psi_io"] = parse_pressure(_read_text("/proc/pressure/io")) or None
+        disk_rates["psi_memory"] = parse_pressure(_read_text("/proc/pressure/memory")) or None
+        return {
+            "observed_at": dt.datetime.now().astimezone().isoformat(),
+            "host": {"cpu_percent": cpu_percent, "load_avg": load},
+            "process": {
+                "rss_bytes": proc.get("rss_bytes") if proc else None,
+                "rss_peak_bytes": proc.get("rss_hwm_bytes") if proc else None,
+                "cpu_percent": proc_cpu,
+            },
+            "cgroup": read_cgroup_memory(pid),
+            "disk": disk_rates,
+            "storage": self._storage_sample(now),
+            "node_restarts": self._unit_nrestarts(now),
+        }
+
+
+REORG_RE = re.compile(r"reorganiz", re.IGNORECASE)
+ERROR_RE = re.compile(r"\b(error|failed|corrupt(?:ion)?)\b", re.IGNORECASE)
+BENIGN_LOG_MARKERS = ("no errors detected",)
+
+
+class LogEventScanner:
+    """Incremental scanner of debug.log for error / reorg evidence."""
+
+    def __init__(self, max_events: int = 20) -> None:
+        self.max_events = max_events
+        self.path: str | None = None
+        self.inode: int | None = None
+        self.offset = 0
+        self.errors = 0
+        self.reorgs = 0
+        self.last_error: dict[str, Any] | None = None
+        self.last_reorg: dict[str, Any] | None = None
+        self.events: collections.deque = collections.deque(maxlen=max_events)
+        self.bytes_scanned = 0
+
+    def scan(self, path: Path | str | None, max_bytes: int = 262144) -> None:
+        if not path:
+            return
+        p = str(path)
+        try:
+            st = os.stat(p)
+        except OSError:
+            return
+        if self.path != p or self.inode != st.st_ino or st.st_size < self.offset:
+            self.path, self.inode, self.offset = p, st.st_ino, 0
+        if st.st_size <= self.offset:
+            return
+        try:
+            with open(p, "rb") as f:
+                f.seek(self.offset)
+                data = f.read(min(max_bytes, st.st_size - self.offset))
+        except OSError:
+            return
+        self.offset += len(data)
+        self.bytes_scanned += len(data)
+        now = dt.datetime.now().astimezone().isoformat()
+        for raw in data.decode("utf-8", "replace").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            is_reorg = bool(REORG_RE.search(line))
+            is_error = bool(ERROR_RE.search(line)) and not any(b in line.lower() for b in BENIGN_LOG_MARKERS)
+            if not (is_reorg or is_error):
+                continue
+            item: dict[str, Any] = {"at": now, "text": line[:300]}
+            if is_reorg:
+                self.reorgs += 1
+                self.last_reorg = item
+                item["kind"] = "reorg"
+            if is_error:
+                self.errors += 1
+                self.last_error = item
+                item["kind"] = "error"
+            self.events.append(item)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "log_errors": self.errors,
+            "log_reorgs": self.reorgs,
+            "last_log_error": self.last_error,
+            "last_reorg": self.last_reorg,
+            "recent_events": list(self.events),
+            "bytes_scanned": self.bytes_scanned,
+        }
+
+
+class ResourceSampler:
+    """Ring buffer of node resource samples (memory / CPU / disk) for charts."""
+
+    def __init__(self, max_samples: int = RESOURCE_SAMPLES) -> None:
+        self.samples: collections.deque = collections.deque(maxlen=max_samples)
+
+    def record(self, system: dict[str, Any] | None, height: int | None) -> None:
+        if not system:
+            return
+        cg = system.get("cgroup") or {}
+        self.samples.append({
+            "time": int(time.time()),
+            "height": height,
+            "memory_current": cg.get("memory_current"),
+            "memory_peak": cg.get("memory_peak"),
+            "rss_bytes": (system.get("process") or {}).get("rss_bytes"),
+            "cpu_percent": (system.get("host") or {}).get("cpu_percent"),
+            "process_cpu_percent": (system.get("process") or {}).get("cpu_percent"),
+            "disk_read_bps": (system.get("disk") or {}).get("read_bytes_per_s"),
+            "disk_write_bps": (system.get("disk") or {}).get("write_bytes_per_s"),
+        })
+
+    def to_history(self, limit: int = 360) -> list[dict[str, Any]]:
+        return list(self.samples)[-limit:]
 
 
 def chain_state_max_age(info_interval: int) -> int:
@@ -550,6 +976,10 @@ class Collector:
         self.sampler = IBDSampler()
         self.traffic = TrafficTracker()
         self.metrics = host_metrics()
+        self.system = SystemSampler(config)
+        self.log_scanner = LogEventScanner()
+        self.resources = ResourceSampler()
+        self.restart_count_observed = 0
         self._last_sample_time = 0.0
         self._observed_pid: int | None = None
         self._daemon_state: str = DAEMON_UNKNOWN
@@ -606,6 +1036,8 @@ class Collector:
         """
         if pid is not None:
             restarted = self._observed_pid is not None and pid != self._observed_pid
+            if restarted:
+                self.restart_count_observed += 1
             if restarted or self._daemon_state == DAEMON_STOPPED:
                 self.invalidate_daemon_caches("innovad process restarted (PID changed)")
             self._observed_pid = pid
@@ -668,11 +1100,16 @@ class Collector:
                         self.poll_source(name)
                     except Exception as exc:
                         source.state.failure(f"poll error: {exc}")
+            system = self.system.sample(pid if daemon.state == DAEMON_RUNNING else None)
+            self.log_scanner.scan(self.config.debug_log)
             snapshot = build_snapshot(self.config, self.info, self.peers, self.blockchain,
                                       self.ibd_tracker, self.sampler, self.metrics, self.traffic,
                                       daemon=daemon, last_known_height=self._last_known_height,
                                       height_state=self.height, log_state=self.log_height,
-                                      netinfo_state=self.netinfo, nettotals_state=self.nettotals)
+                                      netinfo_state=self.netinfo, nettotals_state=self.nettotals,
+                                      system=system, log_events=self.log_scanner.snapshot(),
+                                      resources=self.resources.to_history(240),
+                                      pid_changes_observed=self.restart_count_observed)
             live_height = snapshot.get("chain", {}).get("height")
             if live_height is not None:
                 self._last_known_height = live_height
@@ -693,6 +1130,7 @@ class Collector:
                     ask_queue=peer_agg.get("total_ask_queue"),
                     active_download_peers=peer_agg.get("active_download_peers"),
                 )
+                self.resources.record(system, chain.get("height"))
                 self._last_sample_time = now_mono
             return snapshot
 
@@ -984,7 +1422,11 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
                    height_state: TimedValue | None = None,
                    log_state: TimedValue | None = None,
                    netinfo_state: TimedValue | None = None,
-                   nettotals_state: TimedValue | None = None) -> dict[str, Any]:
+                   nettotals_state: TimedValue | None = None,
+                   system: dict[str, Any] | None = None,
+                   log_events: dict[str, Any] | None = None,
+                   resources: list[dict[str, Any]] | None = None,
+                   pid_changes_observed: int | None = None) -> dict[str, Any]:
     now = dt.datetime.now().astimezone()
     peers = peers_state.value if isinstance(peers_state.value, list) else None
     blockchain = blockchain_state.value if isinstance(blockchain_state.value, dict) else {}
@@ -1181,6 +1623,8 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
 
     session_rate = sampler.session_average(session_start) if session_start is not None else None
     rate_5min = sampler.window_average(300)
+    rate_15min = sampler.window_average(900)
+    rate_60min = sampler.window_average(3600)
     eta_seconds = compute_eta(ibd_tracker.ema_rate, height, estimated_tip)
 
     last_advance = ibd_tracker.last_advance_time()
@@ -1198,7 +1642,7 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
         notices.append(f"Behind the confirmed peer tip by {behind_confirmed} blocks")
 
     return {
-        "api": {"name": "innova-node-dashboard", "version": API_VERSION, "schema": 8},
+        "api": {"name": "innova-node-dashboard", "version": API_VERSION, "schema": 9},
         "dashboard": {"version": APP_VERSION},
         "generated_at": now.isoformat(),
         "node": {
@@ -1210,6 +1654,12 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             "protocol_version": info.get("protocolversion"),
             "started_at": iso(started_at),
             "uptime_seconds": uptime_seconds,
+            "rss_bytes": ((system or {}).get("process") or {}).get("rss_bytes"),
+            "rss_peak_bytes": ((system or {}).get("process") or {}).get("rss_peak_bytes"),
+            "process_cpu_percent": ((system or {}).get("process") or {}).get("cpu_percent"),
+            "cgroup": (system or {}).get("cgroup"),
+            "n_restarts": (system or {}).get("node_restarts"),
+            "pid_changes_observed": pid_changes_observed,
         },
         "chain": {
             "height": height,
@@ -1232,6 +1682,9 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             "behind_confirmed_blocks": behind_confirmed,
             "difficulty": info.get("difficulty"),
             "money_supply": info.get("moneysupply"),
+            "money_supply_verified": blockchain.get("moneysupply_verified"),
+            "money_supply_status": blockchain.get("moneysupply_status"),
+            "money_supply_error": blockchain.get("moneysupply_error"),
             "verification_progress": as_float(blockchain.get("verificationprogress")),
         },
         "network": {
@@ -1259,10 +1712,14 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             "estimated_tip": estimated_tip,
             "current_rate_bpm": round(current_rate, 2) if current_rate is not None else None,
             "rate_5min_bpm": round(rate_5min, 2) if rate_5min is not None else None,
+            "rate_15min_bpm": round(rate_15min, 2) if rate_15min is not None else None,
+            "rate_60min_bpm": round(rate_60min, 2) if rate_60min is not None else None,
             "rate_ema_bpm": round(ibd_tracker.ema_rate, 2) if ibd_tracker.ema_rate is not None else None,
             "session_rate_bpm": round(session_rate, 2) if session_rate is not None else None,
             "eta_seconds": round(eta_seconds) if eta_seconds is not None and eta_seconds < 1e9 else None,
             "last_height_advance_ago_seconds": last_advance_ago,
+            "stalled": sync_state == "stalled",
+            "stall_seconds": last_advance_ago if sync_state == "stalled" else None,
             "sync_state": sync_state,
             "sync_phase": sync_phase,
             "sync_reason": sync_reason,
@@ -1286,8 +1743,21 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             },
             "peers": peer_agg["details"],
         },
-        "host": metrics,
-        "history": sampler.to_history(60),
+        "host": {**(metrics or {}), **((system or {}).get("host") or {})},
+        "disk": (system or {}).get("disk"),
+        "storage": (system or {}).get("storage"),
+        "diagnostics": {
+            "log_errors": (log_events or {}).get("log_errors"),
+            "log_reorgs": (log_events or {}).get("log_reorgs"),
+            "last_log_error": (log_events or {}).get("last_log_error"),
+            "last_reorg": (log_events or {}).get("last_reorg"),
+            "recent_events": (log_events or {}).get("recent_events"),
+            "stalled": sync_state == "stalled",
+            "stall_seconds": last_advance_ago if sync_state == "stalled" else None,
+            "system_observed_at": (system or {}).get("observed_at"),
+        },
+        "history": sampler.to_history(120),
+        "history_resources": resources or [],
         "freshness": {
             "getinfo_age_seconds": info_state.age_seconds(),
             "getpeerinfo_age_seconds": peers_state.age_seconds(),
@@ -1309,6 +1779,9 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             "debug_log_height": log_height is not None,
             "ibd_benchmark": True,
             "host_metrics": bool(metrics.get("total_ram_bytes")),
+            "resource_metrics": system is not None,
+            "storage_metrics": bool((system or {}).get("storage")),
+            "cgroup_metrics": bool((system or {}).get("cgroup")),
         },
         "notices": notices,
         "errors": [],
@@ -1412,6 +1885,8 @@ def main() -> None:
     parser.add_argument("--conf", default=os.getenv("INNOVA_CONF"))
     parser.add_argument("--debug-log", default=os.getenv("INNOVA_DEBUG_LOG"))
     parser.add_argument("--frontend-dir", default=os.getenv("INNOVA_DASHBOARD_FRONTEND"))
+    parser.add_argument("--node-unit", default=os.getenv("INNOVA_DASHBOARD_NODE_UNIT"),
+                        help="systemd unit name of the node (for NRestarts metadata)")
     args = parser.parse_args()
 
     backend = Path(__file__).resolve().parent
@@ -1425,6 +1900,7 @@ def main() -> None:
         timeout_fast=max(2, args.rpc_timeout_fast),
         timeout_slow=max(args.rpc_timeout_fast, args.rpc_timeout_slow),
         build_info_interval=max(0, args.build_info_interval),
+        node_unit=args.node_unit,
     )
 
     server = Server((config.host, config.port), Handler)

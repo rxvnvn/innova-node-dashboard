@@ -171,6 +171,49 @@ function drawHeightGraph(canvas, history) {
   ctx.fillText(integer(minH), pad + 4, pad + gh - 2);
 }
 
+function drawResourceGraph(canvas, history) {
+  if (!canvas || !history || history.length < 2) return;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width = canvas.offsetWidth * (window.devicePixelRatio || 1);
+  const H = canvas.height = (canvas.offsetHeight || 90) * (window.devicePixelRatio || 1);
+  ctx.clearRect(0, 0, W, H);
+  const pad = 8, gw = W - pad * 2, gh = H - pad * 2;
+  ctx.strokeStyle = 'rgba(66,134,255,0.3)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 4; i++) {
+    const y = pad + gh * i / 3;
+    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(W - pad, y); ctx.stroke();
+  }
+  const series = [
+    { key: 'memory_current', color: '#4286ff' },
+    { key: 'memory_peak', color: '#39d98a' },
+    { key: 'cpu_percent', color: '#f5a623' },
+  ];
+  series.forEach(s => {
+    const vals = history.map(h => h[s.key]).filter(v => v != null && !isNaN(Number(v))).map(Number);
+    if (vals.length < 2) return;
+    const minV = Math.min(...vals), maxV = Math.max(...vals);
+    const range = maxV - minV || 1;
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2 * (window.devicePixelRatio || 1);
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < history.length; i++) {
+      const v = history[i][s.key];
+      if (v == null || isNaN(Number(v))) { started = false; continue; }
+      const x = pad + (i / (history.length - 1)) * gw;
+      const y = pad + gh - ((Number(v) - minV) / range) * gh;
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  });
+  ctx.fillStyle = '#8f9bae';
+  ctx.font = `${10 * (window.devicePixelRatio || 1)}px system-ui`;
+  const last = history[history.length - 1];
+  ctx.fillText(`mem ${bytesHuman(last.memory_current)} / peak ${bytesHuman(last.memory_peak)} · cpu ${last.cpu_percent != null ? last.cpu_percent + '%' : '—'}`, pad + 4, pad + 12 * (window.devicePixelRatio || 1));
+}
+
 function renderPeerTable(peers, meta) {
   const tbody = $('peerTableBody');
   const stateEl = $('peerState');
@@ -285,6 +328,8 @@ function render(s) {
   if (rateVisible) {
     text('rateCurrent', formatBpm(ibd.current_rate_bpm));
     text('rate5min', formatBpm(ibd.rate_5min_bpm));
+    text('rate15min', formatBpm(ibd.rate_15min_bpm));
+    text('rate60min', formatBpm(ibd.rate_60min_bpm));
     text('rateSession', formatBpm(ibd.session_rate_bpm));
     const [etaStr, etaUnit] = formatEta(ibd.eta_seconds);
     text('etaVal', etaStr);
@@ -321,6 +366,70 @@ function render(s) {
     text('cpuCount', h.cpu_count != null ? `${h.cpu_count} cores` : '—');
     text('totalRam', bytesHuman(h.total_ram_bytes));
   }
+
+  // Resource metrics
+  const cg = n.cgroup || {};
+  const cgEv = cg.memory_events || {};
+  const dk = s.disk || {};
+  const psiIo = (dk.psi_io || {}).some || {};
+  const psiMem = (dk.psi_memory || {}).some || {};
+  const resVisible = n.rss_bytes != null || cg.memory_current != null || h.cpu_percent != null;
+  $('resourceSection').hidden = !resVisible;
+  if (resVisible) {
+    text('nodeRss', bytesHuman(n.rss_bytes));
+    text('nodeRssPeak', bytesHuman(n.rss_peak_bytes));
+    text('nodeCpu', n.process_cpu_percent != null ? `${n.process_cpu_percent}%` : '—');
+    text('hostCpu', h.cpu_percent != null ? `${h.cpu_percent}%` : '—');
+    text('hostLoad', Array.isArray(h.load_avg) ? h.load_avg.map(x => decimal(x)).join(' / ') : '—');
+    text('cgCurrent', bytesHuman(cg.memory_current));
+    text('cgPeak', bytesHuman(cg.memory_peak));
+    text('cgMax', cg.memory_max === 'max' ? 'max' : bytesHuman(cg.memory_max));
+    text('cgSwap', bytesHuman(cg.memory_swap_current));
+    text('cgOom', cg.memory_events ? `${cgEv.oom ?? 0} / ${cgEv.oom_kill ?? 0}` : '—');
+    text('diskRead', speedHuman(dk.read_bytes_per_s));
+    text('diskWrite', speedHuman(dk.write_bytes_per_s));
+    text('diskOps', dk.read_ops_per_s != null || dk.write_ops_per_s != null ? `${decimal(dk.read_ops_per_s)} / ${decimal(dk.write_ops_per_s)}` : '—');
+    text('psiIo', psiIo.avg10 != null ? `${decimal(psiIo.avg10)}% / ${decimal(psiIo.avg60)}%` : '—');
+    text('psiMem', psiMem.avg10 != null ? `${decimal(psiMem.avg10)}%` : '—');
+  }
+
+  // Storage / supply / restarts
+  const st = s.storage || {};
+  const bd = st.breakdown || {};
+  const storVisible = st.datadir_total_bytes != null || c.money_supply != null || n.n_restarts != null;
+  $('storageSection').hidden = !storVisible;
+  if (storVisible) {
+    text('datadirTotal', bytesHuman(st.datadir_total_bytes));
+    text('sizeBlocks', bytesHuman(bd.blocks));
+    text('sizeBlockindex', bytesHuman(bd.blockindex));
+    text('sizeChainstate', bytesHuman(bd.chainstate));
+    text('sizeWallet', bytesHuman(bd.wallet));
+    text('sizeOther', bytesHuman(bd.other));
+    text('fsFree', bytesHuman(st.filesystem_free_bytes));
+    text('fsUsed', st.filesystem_used_percent != null ? `${st.filesystem_used_percent}%` : '—');
+    text('supply', c.money_supply != null ? decimal(c.money_supply) + ' INN' : '—');
+    text('supplyStatus', c.money_supply_status || (c.money_supply_verified === true ? 'VERIFIED' : '—'));
+    text('nRestarts', integer(n.n_restarts));
+    text('restartsObserved', integer(n.pid_changes_observed));
+  }
+
+  // Diagnostics: errors, reorgs, stalls
+  const dg = s.diagnostics || {};
+  const diagVisible = dg.log_errors != null || dg.log_reorgs != null || ibd.stalled === true;
+  $('diagSection').hidden = !diagVisible;
+  if (diagVisible) {
+    text('logErrors', integer(dg.log_errors));
+    text('logReorgs', integer(dg.log_reorgs));
+    text('stallState', ibd.stalled ? `stalled ${duration(ibd.stall_seconds)}` : 'not stalled');
+    text('lastError', dg.last_log_error ? `${date(dg.last_log_error.at)} — ${dg.last_log_error.text}` : '—');
+    text('lastReorg', dg.last_reorg ? `${date(dg.last_reorg.at)} — ${dg.last_reorg.text}` : '—');
+  }
+
+  // Resource graph
+  const histR = s.history_resources || [];
+  const resGraphVisible = histR.length >= 2;
+  $('resourceGraphSection').hidden = !resGraphVisible;
+  if (resGraphVisible) drawResourceGraph($('resourceGraph'), histR);
 
   const notices = Array.isArray(s.notices) ? s.notices.filter(Boolean) : [];
   $('notices').hidden = !notices.length;

@@ -1,3 +1,31 @@
+## 0.5.0 — 2026-12-21
+
+### Added — full IBD node observability (no wallet-walking RPC added)
+
+- Host/node resource metrics derived locally from `/proc` and cgroupfs (no RPC):
+  host CPU %, load average, node process CPU %, RSS / RSS peak (VmHWM), and the node
+  cgroup's `memory.current`, `memory.peak`, `memory.max`, `memory.swap.current`,
+  `memory.events` (oom / oom_kill / high / max).
+- Disk metrics: whole-device read/write bytes/s and ops/s from `/proc/diskstats`,
+  PSI pressure (`/proc/pressure/io`, `/proc/pressure/memory`).
+- Storage breakdown of the node datadir (`blk*.dat`, `blockindex`, `chainstate`, wallet,
+  other) and filesystem free/used (statvfs), cached for 60 s.
+- Diagnostics: incremental `debug.log` scanner counting errors and reorg lines with
+  last occurrence and recent events (bounded; rotation-safe), stall flag/seconds from
+  the sync verdict, and restart counters (systemd `NRestarts` when `--node-unit` is set,
+  plus PID changes observed by the dashboard).
+- Money supply verification fields from `getblockchaininfo` (`money_supply_verified`,
+  `money_supply_status`, `money_supply_error`).
+- Sync speed now reports 15-minute and 60-minute window averages as well; history ring
+  buffer raised to 1500 samples; new `history_resources` samples (memory current/peak,
+  RSS, CPU %, disk read/write) and a memory & CPU history chart.
+- API schema 8 → 9 (additive; all old fields unchanged).
+
+### Tests
+
+173 tests (was 166): `tests/test_system_metrics.py` covers CPU/diskstats/PSI parsers,
+incremental log scanning and rotation, storage breakdown and resource history.
+
 ## 0.4.3 — 2026-10-28
 
 ### Fixed — the dashboard no longer triggers a ~0.47 GB read burst every minute
