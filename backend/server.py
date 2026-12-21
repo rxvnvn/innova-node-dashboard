@@ -464,6 +464,7 @@ class SystemSampler:
         self._unit_restarts: int | None = None
         self._unit_restarts_at = 0.0
         self._unit_state: str | None = None
+        self._unit_state_at = 0.0
 
     def _unit_nrestarts(self, now: float) -> int | None:
         if not self.config.node_unit:
@@ -481,10 +482,11 @@ class SystemSampler:
     def _unit_actstate(self, now: float) -> str | None:
         if not self.config.node_unit:
             return None
-        if self._unit_restarts_at and now - self._unit_restarts_at < 30:
+        if self._unit_state_at and now - self._unit_state_at < 30:
             return self._unit_state
         code, out, _err = run(["systemctl", "show", "-p", "ActiveState", "--value", self.config.node_unit], 5)
         self._unit_state = out.strip() if code == 0 and out.strip() else None
+        self._unit_state_at = now
         return self._unit_state
 
     def _storage_sample(self, now: float) -> dict[str, Any] | None:
@@ -636,6 +638,7 @@ LOG_ERROR_CLASSES = (
     ("DUPLICATE_POS", re.compile(r"duplicate proof-of-stake", re.I), "duplicate", "info"),
     ("P2P_DISCONNECT", re.compile(r"DEBUG-DISCONNECT|recv-error", re.I), "network", "info"),
     ("ACCEPTBLOCK_FAILED", re.compile(r"AcceptBlock FAILED", re.I), "cascade", "warn"),
+    ("STORE3A_ARMED", re.compile(r"S1\.9 Store3A V2 authoritative armed", re.I), "info", "info"),
     ("STORE3A", re.compile(r"Store3A|store3a", re.I), "error", "error"),
     ("CORRUPT", re.compile(r"corrupt", re.I), "error", "error"),
 )
@@ -682,7 +685,9 @@ class LogEventScanner:
         except OSError:
             return
         if self.path != p or self.inode != st.st_ino or st.st_size < self.offset:
-            self.path, self.inode, self.offset = p, st.st_ino, 0
+            # New file (or rotation): start with the tail window instead of re-reading
+            # the historical head of a multi-hundred-MB log from offset 0.
+            self.path, self.inode, self.offset = p, st.st_ino, max(0, st.st_size - max_bytes)
         if st.st_size <= self.offset:
             return
         try:
