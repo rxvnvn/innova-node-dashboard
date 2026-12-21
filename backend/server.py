@@ -1195,10 +1195,9 @@ def process_pid(config: Config) -> int | None:
     # "restarted" on the next refresh and every cache would be dropped
     # (observed: repeated "PID changed" notices and an empty snapshot).  The
     # daemon is always the longest-lived innovad process.
-    for command in (
-        ["systemctl", "show", "innovad.service", "--property=MainPID", "--value"],
-        ["systemctl", "show", "innova-live.service", "--property=MainPID", "--value"],
-    ):
+    units = ([config.node_unit] if config.node_unit else []) + ["innovad.service", "innova-live.service"]
+    for unit in units:
+        command = ["systemctl", "show", unit, "--property=MainPID", "--value"]
         code, output, _ = run(command, config.timeout)
         candidate = output.split()[0] if output else ""
         if code == 0 and candidate.isdigit() and int(candidate) > 0:
