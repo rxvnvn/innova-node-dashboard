@@ -66,7 +66,7 @@ class TestPolledMethods(unittest.TestCase):
         col = Collector(_config())
         self.assertEqual(
             {source.method for source in col.sources.values()},
-            {"getblockcount", "getnetworkinfo", "getnettotals", "getpeerinfo", "getblockchaininfo"},
+            {"getblockcount", "getnetworkinfo", "getnettotals", "getpeerinfo", "getblockchaininfo", "getmininginfo"},
         )
 
     def test_getinfo_is_opt_in_and_slow(self):

@@ -1,3 +1,28 @@
+## 0.6.0 — 2026-12-21
+
+### Added — detailed memory, IBD/P2P, error classification, storage split, walletless state
+
+- cgroup memory detail: `memory.stat` (anon, file, kernel, slab, slab_reclaimable,
+  slab_unreclaimable, active_file, inactive_file, workingset_refault_file/anon, pgmajfault,
+  pgsteal_file, pgactivate) and `memory.pressure`; memory.events high/max already reported.
+  Process memory split: PSS (smaps_rollup), RssAnon, RssFile, VmSwap. RSS minus MemoryCurrent
+  is never labelled as file cache; overlapping categories are not summed.
+- IBD/P2P: session start timestamp, elapsed time, campaign average rate (blocks/min),
+  explicit `sync_activity` (advancing/stalled/unknown) so a stale chain RPC does not
+  imply stalled sync; `chain_info_fresh`/`chain_info_age_seconds`. getmininginfo added as a
+  cheap RPC source (interval >= 120 s) alongside fresh per-source ages for height/mining.
+- Error classification of debug.log: patterns normalised and classified
+  (benign/duplicate/orphan/network/cascade/error) with count, first/last seen, sample;
+  errors_summary, primary/cascade/benign counters; a log line is no longer an independent defect.
+- Storage breakdown now separates debug.log, undo, temp files, indexes (txloc etc.),
+  metadata and other instead of one Other bucket.
+- Walletless state display: wallet enabled/status/integrity, mining enabled/threads,
+  external payout mode (-miningaddress), staking enabled; a disabled wallet is shown as
+  normal "disabled", never as an empty/broken wallet.
+- Identity: dashboard commit (INNOVA_DASHBOARD_COMMIT), node build dirty flag,
+  systemd service state (ActiveState), plus existing versions.
+- Tests updated (173 tests), frontend render checks green.
+
 ## 0.5.0 — 2026-12-21
 
 ### Added — full IBD node observability (no wallet-walking RPC added)

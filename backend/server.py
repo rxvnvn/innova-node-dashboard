@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
+APP_COMMIT = os.getenv("INNOVA_DASHBOARD_COMMIT", "") or "unversioned"
 API_VERSION = "v1"
 HEIGHT_RE = re.compile(rb"SetBestChain:.*?\bheight=(\d+)\b")
 
@@ -349,6 +350,13 @@ def _kb_value(line: str) -> int | None:
     return None
 
 
+CGROUP_MEM_STAT_KEYS = (
+    "anon", "file", "kernel", "slab", "slab_reclaimable", "slab_unreclaimable",
+    "active_file", "inactive_file", "workingset_refault_file", "workingset_refault_anon",
+    "pgmajfault", "pgsteal_file", "pgactivate",
+)
+
+
 def read_cgroup_memory(pid: int | None) -> dict[str, Any] | None:
     """Effective cgroup memory state of the node process, including file cache."""
     if not pid:
@@ -380,13 +388,26 @@ def read_cgroup_memory(pid: int | None) -> dict[str, Any] | None:
                     events[parts[0]] = int(parts[1])
                 except ValueError:
                     pass
+    stat: dict[str, int] = {}
+    raw_stat = _read_text(base / "memory.stat")
+    if raw_stat:
+        for line in raw_stat.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in CGROUP_MEM_STAT_KEYS:
+                try:
+                    stat[parts[0]] = int(parts[1])
+                except ValueError:
+                    pass
+    pressure = parse_pressure(_read_text(base / "memory.pressure")) or None
     return {
         "path": path,
-        "memory_current": num("memory.current"),
-        "memory_peak": num("memory.peak"),
-        "memory_max": num("memory.max"),
+        "memory_current": num("memory_current"),
+        "memory_peak": num("memory_peak"),
+        "memory_max": num("memory_max"),
         "memory_swap_current": num("memory.swap.current"),
         "memory_events": events or None,
+        "memory_stat": stat or None,
+        "memory_pressure": pressure,
     }
 
 
@@ -396,11 +417,26 @@ def read_process_stats(pid: int | None) -> dict[str, Any] | None:
     status = _read_text(f"/proc/{pid}/status") or ""
     rss = None
     hwm = None
+    rss_anon = None
+    rss_file = None
+    vm_swap = None
     for line in status.splitlines():
         if line.startswith("VmRSS:"):
             rss = _kb_value(line)
         elif line.startswith("VmHWM:"):
             hwm = _kb_value(line)
+        elif line.startswith("RssAnon:"):
+            rss_anon = _kb_value(line)
+        elif line.startswith("RssFile:"):
+            rss_file = _kb_value(line)
+        elif line.startswith("VmSwap:"):
+            vm_swap = _kb_value(line)
+    pss = None
+    smaps = _read_text(f"/proc/{pid}/smaps_rollup") or ""
+    for line in smaps.splitlines():
+        if line.startswith("Pss:"):
+            pss = _kb_value(line)
+            break
     stat = _read_text(f"/proc/{pid}/stat")
     ticks = None
     if stat:
@@ -409,7 +445,9 @@ def read_process_stats(pid: int | None) -> dict[str, Any] | None:
             ticks = int(rest[11]) + int(rest[12])  # utime + stime
         except (ValueError, IndexError):
             ticks = None
-    return {"rss_bytes": rss, "rss_hwm_bytes": hwm, "cpu_ticks": ticks}
+    return {"rss_bytes": rss, "rss_hwm_bytes": hwm, "cpu_ticks": ticks,
+            "rss_anon_bytes": rss_anon, "rss_file_bytes": rss_file,
+            "vm_swap_bytes": vm_swap, "pss_bytes": pss}
 
 
 class SystemSampler:
@@ -425,6 +463,7 @@ class SystemSampler:
         self._storage_at = 0.0
         self._unit_restarts: int | None = None
         self._unit_restarts_at = 0.0
+        self._unit_state: str | None = None
 
     def _unit_nrestarts(self, now: float) -> int | None:
         if not self.config.node_unit:
@@ -439,6 +478,15 @@ class SystemSampler:
             self._unit_restarts = None
         return self._unit_restarts
 
+    def _unit_actstate(self, now: float) -> str | None:
+        if not self.config.node_unit:
+            return None
+        if self._unit_restarts_at and now - self._unit_restarts_at < 30:
+            return self._unit_state
+        code, out, _err = run(["systemctl", "show", "-p", "ActiveState", "--value", self.config.node_unit], 5)
+        self._unit_state = out.strip() if code == 0 and out.strip() else None
+        return self._unit_state
+
     def _storage_sample(self, now: float) -> dict[str, Any] | None:
         datadir = self.config.datadir
         if not datadir:
@@ -446,7 +494,9 @@ class SystemSampler:
         if self._storage is not None and now - self._storage_at < SYSTEM_STORAGE_INTERVAL:
             return self._storage
         root = Path(datadir)
-        breakdown = {"blocks": 0, "blockindex": 0, "chainstate": 0, "wallet": 0, "other": 0}
+        breakdown = {"blocks": 0, "blockindex": 0, "chainstate": 0, "wallet": 0,
+                     "debug_log": 0, "undo": 0, "temp": 0, "indexes": 0,
+                     "metadata": 0, "other": 0}
         total = 0
         try:
             for entry in os.scandir(root):
@@ -473,6 +523,16 @@ class SystemSampler:
                     breakdown["chainstate"] += size
                 elif name.startswith("wallet"):
                     breakdown["wallet"] += size
+                elif name.startswith("debug.log"):
+                    breakdown["debug_log"] += size
+                elif name.startswith("undo"):
+                    breakdown["undo"] += size
+                elif "tmp" in name.lower():
+                    breakdown["temp"] += size
+                elif name.startswith(("txloc", "index", "hashindex", "records", "derived")):
+                    breakdown["indexes"] += size
+                elif name.endswith((".dat", ".json", ".pid", ".lock", ".conf", ".log", ".bak")):
+                    breakdown["metadata"] += size
                 else:
                     breakdown["other"] += size
             vfs = os.statvfs(root)
@@ -549,18 +609,49 @@ class SystemSampler:
             "process": {
                 "rss_bytes": proc.get("rss_bytes") if proc else None,
                 "rss_peak_bytes": proc.get("rss_hwm_bytes") if proc else None,
+                "rss_anon_bytes": proc.get("rss_anon_bytes") if proc else None,
+                "rss_file_bytes": proc.get("rss_file_bytes") if proc else None,
+                "pss_bytes": proc.get("pss_bytes") if proc else None,
+                "vm_swap_bytes": proc.get("vm_swap_bytes") if proc else None,
                 "cpu_percent": proc_cpu,
             },
             "cgroup": read_cgroup_memory(pid),
             "disk": disk_rates,
             "storage": self._storage_sample(now),
             "node_restarts": self._unit_nrestarts(now),
+            "node_service": self._unit_actstate(now),
         }
 
 
 REORG_RE = re.compile(r"reorganiz", re.IGNORECASE)
 ERROR_RE = re.compile(r"\b(error|failed|corrupt(?:ion)?)\b", re.IGNORECASE)
 BENIGN_LOG_MARKERS = ("no errors detected",)
+
+# Ordered classification of debug.log error lines (first match wins). "kind" separates
+# benign/duplicate/orphan/network chatter from cascade messages and primary errors so a
+# log line is not counted as an independent defect.
+LOG_ERROR_CLASSES = (
+    ("ORPHAN_LIMIT", re.compile(r"exceeded orphan limit", re.I), "orphan", "info"),
+    ("ALREADY_HAVE_BLOCK", re.compile(r"already have block|block already in authoritative|already in authoritative VN index", re.I), "duplicate", "info"),
+    ("DUPLICATE_POS", re.compile(r"duplicate proof-of-stake", re.I), "duplicate", "info"),
+    ("P2P_DISCONNECT", re.compile(r"DEBUG-DISCONNECT|recv-error", re.I), "network", "info"),
+    ("ACCEPTBLOCK_FAILED", re.compile(r"AcceptBlock FAILED", re.I), "cascade", "warn"),
+    ("STORE3A", re.compile(r"Store3A|store3a", re.I), "error", "error"),
+    ("CORRUPT", re.compile(r"corrupt", re.I), "error", "error"),
+)
+
+
+def normalize_log_pattern(line: str) -> str:
+    s = re.sub(r"[0-9a-fA-F]{16,}", "<hash>", line)
+    s = re.sub(r"\d+", "<n>", s)
+    return s[:200]
+
+
+def classify_log_error(line: str) -> dict[str, str]:
+    for name, rx, kind, severity in LOG_ERROR_CLASSES:
+        if rx.search(line):
+            return {"pattern": name, "kind": kind, "severity": severity}
+    return {"pattern": normalize_log_pattern(line), "kind": "error", "severity": "error"}
 
 
 class LogEventScanner:
@@ -577,6 +668,10 @@ class LogEventScanner:
         self.last_reorg: dict[str, Any] | None = None
         self.events: collections.deque = collections.deque(maxlen=max_events)
         self.bytes_scanned = 0
+        self.errors_by_pattern: dict[str, dict[str, Any]] = {}
+        self.external_payout = False
+        self.wallet_disabled = False
+        self.staking_disabled = False
 
     def scan(self, path: Path | str | None, max_bytes: int = 262144) -> None:
         if not path:
@@ -603,6 +698,12 @@ class LogEventScanner:
             line = raw.strip()
             if not line:
                 continue
+            if "Using fixed PoW mining payout address" in line:
+                self.external_payout = True
+            if "Wallet disabled (-disablewallet)" in line:
+                self.wallet_disabled = True
+            if line.startswith("Staking disabled"):
+                self.staking_disabled = True
             is_reorg = bool(REORG_RE.search(line))
             is_error = bool(ERROR_RE.search(line)) and not any(b in line.lower() for b in BENIGN_LOG_MARKERS)
             if not (is_reorg or is_error):
@@ -616,9 +717,19 @@ class LogEventScanner:
                 self.errors += 1
                 self.last_error = item
                 item["kind"] = "error"
+                cls = classify_log_error(line)
+                rec = self.errors_by_pattern.get(cls["pattern"])
+                if rec is None:
+                    rec = {"pattern": cls["pattern"], "count": 0, "first_at": now, "last_at": now,
+                           "kind": cls["kind"], "severity": cls["severity"], "sample": line[:240]}
+                    self.errors_by_pattern[cls["pattern"]] = rec
+                rec["count"] += 1
+                rec["last_at"] = now
             self.events.append(item)
 
     def snapshot(self) -> dict[str, Any]:
+        summary = sorted(self.errors_by_pattern.values(),
+                         key=lambda r: (-int(r["count"]), str(r["pattern"])))[:25]
         return {
             "log_errors": self.errors,
             "log_reorgs": self.reorgs,
@@ -626,6 +737,17 @@ class LogEventScanner:
             "last_reorg": self.last_reorg,
             "recent_events": list(self.events),
             "bytes_scanned": self.bytes_scanned,
+            "errors_summary": summary,
+            "log_errors_unique": len(self.errors_by_pattern),
+            "log_errors_primary": sum(int(r["count"]) for r in self.errors_by_pattern.values()
+                                      if r["kind"] == "error"),
+            "log_errors_cascade": sum(int(r["count"]) for r in self.errors_by_pattern.values()
+                                      if r["kind"] == "cascade"),
+            "log_errors_benign": sum(int(r["count"]) for r in self.errors_by_pattern.values()
+                                     if r["kind"] in ("info", "duplicate", "orphan", "network")),
+            "mining_external_payout_logged": self.external_payout,
+            "wallet_disabled_logged": self.wallet_disabled,
+            "staking_disabled_logged": self.staking_disabled,
         }
 
 
@@ -644,6 +766,8 @@ class ResourceSampler:
             "height": height,
             "memory_current": cg.get("memory_current"),
             "memory_peak": cg.get("memory_peak"),
+            "memory_anon": (cg.get("memory_stat") or {}).get("anon"),
+            "memory_file": (cg.get("memory_stat") or {}).get("file"),
             "rss_bytes": (system.get("process") or {}).get("rss_bytes"),
             "cpu_percent": (system.get("host") or {}).get("cpu_percent"),
             "process_cpu_percent": (system.get("process") or {}).get("cpu_percent"),
@@ -731,6 +855,7 @@ def resolve_sync_phase(*, ibd_rpc: bool | None, chain_fresh: bool,
 class IBDTracker:
     def __init__(self) -> None:
         self.session_start_height: int | None = None
+        self.started_at: float | None = None
         self.session_observed_height: int | None = None
         self.last_height: int | None = None
         self.last_height_change: float = 0.0
@@ -747,6 +872,7 @@ class IBDTracker:
             return
         now = now or time.time()
         if self.session_start_height is None:
+            self.started_at = now
             self.session_start_height = height
             self.session_observed_height = height
             self.last_height = height
@@ -963,6 +1089,8 @@ class Collector:
             "nettotals": RpcSource("nettotals", "getnettotals", config.info_interval, config.timeout_fast, lambda v: isinstance(v, dict)),
             "peers": RpcSource("peers", "getpeerinfo", config.peer_interval, max(config.timeout_fast, 10), lambda v: isinstance(v, list)),
             "blockchain": RpcSource("blockchain", "getblockchaininfo", config.info_interval, max(config.timeout_fast, 10), lambda v: isinstance(v, dict)),
+            # Cheap mining state (cpumining/cputhreads); never a wallet walk on a walletless node.
+            "mining": RpcSource("mining", "getmininginfo", max(config.info_interval, 120), config.timeout_slow, lambda v: isinstance(v, dict)),
         }
         if config.build_info_interval > 0:
             self.sources["info"] = RpcSource("info", "getinfo", config.build_info_interval,
@@ -1007,6 +1135,10 @@ class Collector:
     @property
     def blockchain(self) -> TimedValue:
         return self.sources["blockchain"].state
+
+    @property
+    def mining(self) -> TimedValue:
+        return self.sources["mining"].state
 
     @property
     def height(self) -> TimedValue:
@@ -1109,7 +1241,8 @@ class Collector:
                                       netinfo_state=self.netinfo, nettotals_state=self.nettotals,
                                       system=system, log_events=self.log_scanner.snapshot(),
                                       resources=self.resources.to_history(240),
-                                      pid_changes_observed=self.restart_count_observed)
+                                      pid_changes_observed=self.restart_count_observed,
+                                      mining_state=self.sources["mining"].state)
             live_height = snapshot.get("chain", {}).get("height")
             if live_height is not None:
                 self._last_known_height = live_height
@@ -1425,7 +1558,8 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
                    system: dict[str, Any] | None = None,
                    log_events: dict[str, Any] | None = None,
                    resources: list[dict[str, Any]] | None = None,
-                   pid_changes_observed: int | None = None) -> dict[str, Any]:
+                   pid_changes_observed: int | None = None,
+                   mining_state: TimedValue | None = None) -> dict[str, Any]:
     now = dt.datetime.now().astimezone()
     peers = peers_state.value if isinstance(peers_state.value, list) else None
     blockchain = blockchain_state.value if isinstance(blockchain_state.value, dict) else {}
@@ -1468,6 +1602,23 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             info[key] = buildinfo[key]
     info["buildcommit"] = buildinfo.get("buildcommit")
     info["builddirty"] = buildinfo.get("builddirty")
+
+    mining_rpc = mining_state.value if (mining_state is not None and isinstance(mining_state.value, dict)) else {}
+    log_ev = log_events or {}
+    wallet_enabled: bool | None = None
+    if "wallet_enabled" in buildinfo:
+        wallet_enabled = bool(buildinfo.get("wallet_enabled"))
+    elif buildinfo.get("wallet_status") == "disabled":
+        wallet_enabled = False
+    elif buildinfo:
+        wallet_enabled = True
+    elif log_ev.get("wallet_disabled_logged"):
+        wallet_enabled = False
+    staking_enabled: bool | None = None
+    if log_ev.get("wallet_disabled_logged") or log_ev.get("staking_disabled_logged"):
+        staking_enabled = False
+    elif log_ev.get("wallet_disabled_logged") is False and log_ev.get("bytes_scanned"):
+        staking_enabled = None  # not asserted without explicit evidence
 
     daemon = daemon or DaemonState()
     running = daemon.state == DAEMON_RUNNING
@@ -1630,6 +1781,18 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
     last_advance_ago = None
     if last_advance:
         last_advance_ago = max(0, int(time.time() - last_advance))
+    sync_activity: str | None = None
+    if running:
+        if last_advance_ago is None:
+            sync_activity = "unknown"
+        elif last_advance_ago <= max(90, config.refresh * 12):
+            sync_activity = "advancing"
+        else:
+            sync_activity = "stalled"
+    campaign_elapsed = int(time.time() - ibd_tracker.started_at) if ibd_tracker.started_at else None
+    campaign_rate = None
+    if height is not None and session_start is not None and campaign_elapsed and campaign_elapsed > 0:
+        campaign_rate = round((height - session_start) / float(campaign_elapsed) * 60.0, 2)
 
     notices = [notice for notice in (info_state.warning, peers_state.warning, blockchain_state.warning) if notice]
     if running and sync_phase == "degraded":
@@ -1642,7 +1805,7 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
 
     return {
         "api": {"name": "innova-node-dashboard", "version": API_VERSION, "schema": 9},
-        "dashboard": {"version": APP_VERSION},
+        "dashboard": {"version": APP_VERSION, "commit": APP_COMMIT},
         "generated_at": now.isoformat(),
         "node": {
             "online": online,
@@ -1659,6 +1822,28 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             "cgroup": (system or {}).get("cgroup"),
             "n_restarts": (system or {}).get("node_restarts"),
             "pid_changes_observed": pid_changes_observed,
+            "service_state": (system or {}).get("node_service"),
+            "process_memory": {
+                "rss_anon_bytes": ((system or {}).get("process") or {}).get("rss_anon_bytes"),
+                "rss_file_bytes": ((system or {}).get("process") or {}).get("rss_file_bytes"),
+                "pss_bytes": ((system or {}).get("process") or {}).get("pss_bytes"),
+                "vm_swap_bytes": ((system or {}).get("process") or {}).get("vm_swap_bytes"),
+            },
+        },
+        "wallet": {
+            "enabled": wallet_enabled,
+            "status": buildinfo.get("wallet_status"),
+            "integrity": buildinfo.get("wallet_integrity"),
+            "values_trusted": buildinfo.get("wallet_values_trusted"),
+        },
+        "mining": {
+            "enabled": bool(mining_rpc.get("cpumining")) if mining_rpc else None,
+            "threads": mining_rpc.get("cputhreads") if mining_rpc else None,
+            "requested_threads": mining_rpc.get("requestedcputhreads") if mining_rpc else None,
+            "hashing": mining_rpc.get("cpuhashing") if mining_rpc else None,
+            "pause_reason": mining_rpc.get("cpupausereason") if mining_rpc else None,
+            "external_payout": bool(log_ev.get("mining_external_payout_logged")) if log_ev else None,
+            "staking_enabled": staking_enabled,
         },
         "chain": {
             "height": height,
@@ -1708,6 +1893,12 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
         "ibd": {
             "session_type": session_type,
             "session_start_height": session_start,
+            "session_started_at": iso(dt.datetime.fromtimestamp(ibd_tracker.started_at).astimezone()) if ibd_tracker.started_at else None,
+            "elapsed_seconds": campaign_elapsed,
+            "campaign_rate_bpm": campaign_rate,
+            "sync_activity": sync_activity,
+            "chain_info_fresh": chain_fresh,
+            "chain_info_age_seconds": chain_age_seconds,
             "estimated_tip": estimated_tip,
             "current_rate_bpm": round(current_rate, 2) if current_rate is not None else None,
             "rate_5min_bpm": round(rate_5min, 2) if rate_5min is not None else None,
@@ -1751,6 +1942,11 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             "last_log_error": (log_events or {}).get("last_log_error"),
             "last_reorg": (log_events or {}).get("last_reorg"),
             "recent_events": (log_events or {}).get("recent_events"),
+            "errors_summary": (log_events or {}).get("errors_summary"),
+            "log_errors_unique": (log_events or {}).get("log_errors_unique"),
+            "log_errors_primary": (log_events or {}).get("log_errors_primary"),
+            "log_errors_cascade": (log_events or {}).get("log_errors_cascade"),
+            "log_errors_benign": (log_events or {}).get("log_errors_benign"),
             "stalled": sync_state == "stalled",
             "stall_seconds": last_advance_ago if sync_state == "stalled" else None,
             "system_observed_at": (system or {}).get("observed_at"),
@@ -1770,6 +1966,10 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             "getnettotals_age_seconds": nettotals_state.age_seconds() if nettotals_state is not None else None,
             "getnetworkinfo_failures": netinfo_state.failures if netinfo_state is not None else None,
             "getnettotals_failures": nettotals_state.failures if nettotals_state is not None else None,
+            "height_age_seconds": height_state.age_seconds() if height_state is not None else None,
+            "height_failures": height_state.failures if height_state is not None else None,
+            "getmininginfo_age_seconds": mining_state.age_seconds() if mining_state is not None else None,
+            "getmininginfo_failures": mining_state.failures if mining_state is not None else None,
             "getinfo_enabled": bool(config.build_info_interval > 0),
         },
         "features": {
@@ -1781,6 +1981,8 @@ def build_snapshot(config: Config, info_state: TimedValue, peers_state: TimedVal
             "resource_metrics": system is not None,
             "storage_metrics": bool((system or {}).get("storage")),
             "cgroup_metrics": bool((system or {}).get("cgroup")),
+            "wallet_state": wallet_enabled is not None,
+            "mining_metrics": bool(mining_rpc),
         },
         "notices": notices,
         "errors": [],

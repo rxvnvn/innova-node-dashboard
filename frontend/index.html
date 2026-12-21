@@ -43,6 +43,10 @@
           <div><span class="ibd-label">Estimated network height</span><b id="estTip">—</b></div>
           <div><span class="ibd-label">Daemon uptime</span><b id="ibdUptime">—</b></div>
           <div><span class="ibd-label">Last height advance</span><b id="lastAdvance">—</b></div>
+          <div><span class="ibd-label">Sync activity</span><b id="syncActivity">—</b></div>
+          <div><span class="ibd-label">IBD started</span><b id="ibdStarted">—</b></div>
+          <div><span class="ibd-label">IBD elapsed</span><b id="ibdElapsed">—</b></div>
+          <div><span class="ibd-label">Campaign avg (blocks/min)</span><b id="campaignRate">—</b></div>
         </div>
       </section>
 
@@ -121,6 +125,17 @@
         <div><span>Disk read / write ops</span><b id="diskOps">—</b></div>
         <div><span>IO pressure some 10s / 60s</span><b id="psiIo">—</b></div>
         <div><span>Memory pressure some 10s</span><b id="psiMem">—</b></div>
+        <div><span>cgroup anon</span><b id="cgAnon">—</b></div>
+        <div><span>cgroup file (cache)</span><b id="cgFile">—</b></div>
+        <div><span>cgroup active_file</span><b id="cgActiveFile">—</b></div>
+        <div><span>cgroup inactive_file</span><b id="cgInactiveFile">—</b></div>
+        <div><span>cgroup slab reclaimable</span><b id="cgSlabReclaim">—</b></div>
+        <div><span>cgroup slab unreclaimable</span><b id="cgSlabUnreclaim">—</b></div>
+        <div><span>cgroup kernel</span><b id="cgKernel">—</b></div>
+        <div><span>cgroup workingset refault / major faults</span><b id="cgRefault">—</b></div>
+        <div><span>cgroup events high / max</span><b id="cgHighMax">—</b></div>
+        <div><span>cgroup memory pressure 10s / 60s</span><b id="cgPsiMem">—</b></div>
+        <div><span>Process PSS / RssAnon / RssFile</span><b id="procMemSplit">—</b></div>
       </section>
 
       <section id="storageSection" class="details" hidden>
@@ -129,6 +144,11 @@
         <div><span>Block index</span><b id="sizeBlockindex">—</b></div>
         <div><span>Chainstate</span><b id="sizeChainstate">—</b></div>
         <div><span>Wallet</span><b id="sizeWallet">—</b></div>
+        <div><span>debug.log</span><b id="sizeDebugLog">—</b></div>
+        <div><span>undo</span><b id="sizeUndo">—</b></div>
+        <div><span>temp files</span><b id="sizeTemp">—</b></div>
+        <div><span>indexes (txloc etc.)</span><b id="sizeIndexes">—</b></div>
+        <div><span>metadata</span><b id="sizeMetadata">—</b></div>
         <div><span>Other</span><b id="sizeOther">—</b></div>
         <div><span>Filesystem free</span><b id="fsFree">—</b></div>
         <div><span>Filesystem used</span><b id="fsUsed">—</b></div>
@@ -139,8 +159,10 @@
       </section>
 
       <section id="diagSection" class="details" hidden>
-        <div><span>Log errors</span><b id="logErrors">—</b></div>
+        <div><span>Log errors (all matching lines)</span><b id="logErrors">—</b></div>
+        <div><span>Errors: unique / primary / cascade / benign</span><b id="logErrorsBreak">—</b></div>
         <div><span>Log reorgs</span><b id="logReorgs">—</b></div>
+        <div><span>Error patterns</span><b id="errorsSummary">—</b></div>
         <div><span>Stall state</span><b id="stallState">—</b></div>
         <div><span>Last error</span><b id="lastError">—</b></div>
         <div><span>Last reorg</span><b id="lastReorg">—</b></div>
@@ -151,9 +173,22 @@
         <canvas id="resourceGraph" width="600" height="90"></canvas>
       </section>
 
+      <section id="walletSection" class="details" hidden>
+        <div><span>Wallet enabled</span><b id="walletEnabled">—</b></div>
+        <div><span>Wallet status</span><b id="walletStatus">—</b></div>
+        <div><span>Wallet integrity</span><b id="walletIntegrity">—</b></div>
+        <div><span>Mining enabled</span><b id="miningEnabled">—</b></div>
+        <div><span>Mining threads</span><b id="miningThreads">—</b></div>
+        <div><span>External payout mode</span><b id="externalPayout">—</b></div>
+        <div><span>Staking enabled</span><b id="stakingEnabled">—</b></div>
+      </section>
+
       <section id="hostSection" class="details" hidden>
         <div><span>Version</span><b id="version">—</b></div>
         <div><span>Build commit</span><b id="build">—</b></div>
+        <div><span>Build dirty</span><b id="buildDirty">—</b></div>
+        <div><span>Service state</span><b id="serviceState">—</b></div>
+        <div><span>Dashboard commit</span><b id="dashCommit">—</b></div>
         <div><span>CPU</span><b id="cpuCount">—</b></div>
         <div><span>Total RAM</span><b id="totalRam">—</b></div>
         <div><span>API</span><b id="api">—</b></div>

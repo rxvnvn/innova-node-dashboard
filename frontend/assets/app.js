@@ -290,6 +290,9 @@ function render(s) {
   text('build', n.build_commit);
   text('api', s.api?.version);
   renderReleaseVersion($('dashVersion'), s.dashboard?.version);
+  text('dashCommit', s.dashboard?.commit || '—');
+  text('buildDirty', n.build_dirty == null ? '—' : String(n.build_dirty));
+  text('serviceState', n.service_state || '—');
 
   text('ibd', syncHeadline(c, ibd));
   text('updated', relativeAgo(s.generated_at));
@@ -320,6 +323,10 @@ function render(s) {
     text('estTip', integer(ibd.estimated_tip));
     text('ibdUptime', duration(n.uptime_seconds));
     text('lastAdvance', ibd.last_height_advance_ago_seconds != null ? ageLabel(ibd.last_height_advance_ago_seconds) : '—');
+    text('syncActivity', ibd.sync_activity || '—');
+    text('ibdStarted', ibd.session_started_at ? date(ibd.session_started_at) : '—');
+    text('ibdElapsed', duration(ibd.elapsed_seconds));
+    text('campaignRate', formatBpm(ibd.campaign_rate_bpm));
   }
 
   // Rate section
@@ -391,6 +398,20 @@ function render(s) {
     text('diskOps', dk.read_ops_per_s != null || dk.write_ops_per_s != null ? `${decimal(dk.read_ops_per_s)} / ${decimal(dk.write_ops_per_s)}` : '—');
     text('psiIo', psiIo.avg10 != null ? `${decimal(psiIo.avg10)}% / ${decimal(psiIo.avg60)}%` : '—');
     text('psiMem', psiMem.avg10 != null ? `${decimal(psiMem.avg10)}%` : '—');
+    const ms = cg.memory_stat || {};
+    const cgP = ((cg.memory_pressure || {}).some) || {};
+    text('cgAnon', bytesHuman(ms.anon));
+    text('cgFile', bytesHuman(ms.file));
+    text('cgActiveFile', bytesHuman(ms.active_file));
+    text('cgInactiveFile', bytesHuman(ms.inactive_file));
+    text('cgSlabReclaim', bytesHuman(ms.slab_reclaimable));
+    text('cgSlabUnreclaim', bytesHuman(ms.slab_unreclaimable));
+    text('cgKernel', bytesHuman(ms.kernel));
+    text('cgRefault', ms.workingset_refault_file != null || ms.pgmajfault != null ? `${integer(ms.workingset_refault_file)} / ${integer(ms.pgmajfault)}` : '—');
+    text('cgHighMax', cg.memory_events ? `${cgEv.high ?? 0} / ${cgEv.max ?? 0}` : '—');
+    text('cgPsiMem', cgP.avg10 != null ? `${decimal(cgP.avg10)}% / ${decimal(cgP.avg60)}%` : '—');
+    const pm = n.process_memory || {};
+    text('procMemSplit', pm.pss_bytes != null || pm.rss_anon_bytes != null ? `${bytesHuman(pm.pss_bytes)} / ${bytesHuman(pm.rss_anon_bytes)} / ${bytesHuman(pm.rss_file_bytes)}` : '—');
   }
 
   // Storage / supply / restarts
@@ -404,6 +425,11 @@ function render(s) {
     text('sizeBlockindex', bytesHuman(bd.blockindex));
     text('sizeChainstate', bytesHuman(bd.chainstate));
     text('sizeWallet', bytesHuman(bd.wallet));
+    text('sizeDebugLog', bytesHuman(bd.debug_log));
+    text('sizeUndo', bytesHuman(bd.undo));
+    text('sizeTemp', bytesHuman(bd.temp));
+    text('sizeIndexes', bytesHuman(bd.indexes));
+    text('sizeMetadata', bytesHuman(bd.metadata));
     text('sizeOther', bytesHuman(bd.other));
     text('fsFree', bytesHuman(st.filesystem_free_bytes));
     text('fsUsed', st.filesystem_used_percent != null ? `${st.filesystem_used_percent}%` : '—');
@@ -419,10 +445,28 @@ function render(s) {
   $('diagSection').hidden = !diagVisible;
   if (diagVisible) {
     text('logErrors', integer(dg.log_errors));
+    text('logErrorsBreak', dg.log_errors != null ? `${integer(dg.log_errors_unique)} / ${integer(dg.log_errors_primary)} / ${integer(dg.log_errors_cascade)} / ${integer(dg.log_errors_benign)}` : '—');
+    const es = Array.isArray(dg.errors_summary) ? dg.errors_summary : [];
+    text('errorsSummary', es.length ? es.slice(0, 8).map(e => `${e.pattern}×${e.count} (${e.kind}/${e.severity})`).join(' · ') : '—');
     text('logReorgs', integer(dg.log_reorgs));
     text('stallState', ibd.stalled ? `stalled ${duration(ibd.stall_seconds)}` : 'not stalled');
     text('lastError', dg.last_log_error ? `${date(dg.last_log_error.at)} — ${dg.last_log_error.text}` : '—');
     text('lastReorg', dg.last_reorg ? `${date(dg.last_reorg.at)} — ${dg.last_reorg.text}` : '—');
+  }
+
+  // Wallet / mining state
+  const wal = s.wallet || {};
+  const mng = s.mining || {};
+  const wmVisible = wal.enabled != null || wal.status != null || mng.enabled != null || mng.external_payout != null;
+  $('walletSection').hidden = !wmVisible;
+  if (wmVisible) {
+    text('walletEnabled', wal.enabled == null ? '—' : (wal.enabled ? 'yes' : 'no (disabled)'));
+    text('walletStatus', wal.status || '—');
+    text('walletIntegrity', wal.integrity || (wal.enabled === false ? 'not applicable (disabled)' : '—'));
+    text('miningEnabled', mng.enabled == null ? '—' : (mng.enabled ? 'yes' : 'no'));
+    text('miningThreads', mng.threads != null ? `${integer(mng.threads)} (requested ${integer(mng.requested_threads)})` : '—');
+    text('externalPayout', mng.external_payout == null ? '—' : (mng.external_payout ? 'external payout address (-miningaddress)' : 'no'));
+    text('stakingEnabled', mng.staking_enabled == null ? '—' : (mng.staking_enabled ? 'yes' : 'no'));
   }
 
   // Resource graph

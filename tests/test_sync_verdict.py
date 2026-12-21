@@ -255,7 +255,7 @@ class TestSnapshotScenarios(unittest.TestCase):
             self.assertIn(key, snap)
         self.assertEqual(snap["api"]["version"], "v1")
         self.assertEqual(snap["api"]["schema"], 9)
-        self.assertEqual(snap["dashboard"]["version"], "0.5.0")
+        self.assertEqual(snap["dashboard"]["version"], "0.6.0")
         for key in ("height", "height_source", "initial_block_download",
                     "verification_progress"):
             self.assertIn(key, snap["chain"])
